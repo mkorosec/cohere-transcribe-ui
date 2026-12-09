@@ -122,8 +122,8 @@
     <p>Drop an audio or video file here</p>
     <div class="buttons">
       <button id="choose">Choose file</button>
-      <button id="record">Record from microphone</button>
-      <button id="live">Live transcription</button>
+      <button id="record" disabled>Record from microphone</button>
+      <button id="live" disabled>Live transcription</button>
     </div>
     <form id="yt" hidden>
       <input type="url" name="url" id="yt-url" placeholder="…or paste a YouTube URL" required>
@@ -199,27 +199,30 @@ let audioBlob = null, audioName = null, result = null, recorder = null;
 
 let models = [];
 const modelLabel = key => (models.find(m => m.key === key) || {}).label || key;
-const modelReady = key => (models.find(m => m.key === key) || {}).status === "ready";
+const modelReady = key => ["ready", "available"].includes(models.find(m => m.key === key)?.status);
+const comparisonModels = () => models.filter(m => m.key === "nano" || m.key === "full");
 const busy = () => !!live || $("go").dataset.busy === "1";
 
 function updateButtons() {
   $("go").disabled = !audioBlob || busy() || !modelReady($("model").value);
-  $("compare-btn").disabled = !audioBlob || busy() || !models.every(m => m.status === "ready");
+  $("compare-btn").disabled = !audioBlob || busy() || !comparisonModels().every(m => m.status === "ready");
+  $("live").disabled = !!live?.stopping || !live && !modelReady($("model").value);
+  $("record").disabled = !!live || !modelReady($("model").value);
 }
 
 function renderModels() {
-  // The picker and comparison only appear when the server was started with --full
-  $("model-field").hidden = $("compare-btn").hidden = models.length < 2;
+  $("model-field").hidden = false;
+  $("compare-btn").hidden = comparisonModels().length < 2;
   const sel = $("model"), current = sel.value;
   sel.textContent = "";
   for (const m of models) {
     const o = document.createElement("option");
     o.value = m.key;
-    o.textContent = m.label + (m.status === "ready" ? "" : m.status.startsWith("error") ? " (failed to load)" : " (loading…)");
-    o.disabled = m.status !== "ready";
+    o.textContent = m.label + (modelReady(m.key) ? "" : m.status.startsWith("error") ? " (failed to load)" : " (loading…)");
+    o.disabled = !modelReady(m.key);
     sel.append(o);
   }
-  if (current && modelReady(current)) sel.value = current;
+  sel.value = current || models[0].key;
   updateButtons();
 }
 
@@ -227,7 +230,7 @@ async function loadInfo(first) {
   const info = await (await fetch("/info")).json();
   models = info.models;
   if (first) {
-    $("info").textContent = `Cohere Transcribe 2 · running locally on ${info.device}`;
+    $("info").textContent = "Transcription runs on the server";
     $("yt").hidden = !info.youtube;
     for (const code of info.languages) {
       const o = document.createElement("option");
@@ -537,7 +540,11 @@ async function startLive() {
     else if (msg.type === "final") { live.finals.push(msg); liveFinal(msg.text); }
     else if (msg.type === "done") finishLive();
   };
-  ws.onclose = () => { if (live === session && !session.done) finishLive(); };
+  ws.onclose = e => {
+    if (live !== session || session.done) return;
+    finishLive();
+    if (e.code !== 1000) setStatus(e.reason || "Live connection closed", true);
+  };
   ws.onerror = () => { if (live === session) setStatus("Live connection failed", true); };
 
   audioBlob = null; result = null;
@@ -663,7 +670,7 @@ async function compareModels() {
   $("details").hidden = true; $("compare").hidden = true;
   const results = [];
   try {
-    for (const m of models) {
+    for (const m of comparisonModels()) {
       setStatus(`Transcribing with ${m.label}…`);
       const fd = new FormData();
       fd.append("audio", audioBlob, audioName);

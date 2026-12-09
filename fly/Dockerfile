@@ -12,15 +12,17 @@ RUN uv pip install --system --no-cache --index-url https://download.pytorch.org/
 # transformers is pinned to a main-branch commit until a release supports cohere_asr_v2
 RUN uv pip install --system --no-cache \
     "transformers @ https://github.com/huggingface/transformers/archive/6c61289f4406a3a8292da5d7273bd07419a19fd3.tar.gz" \
-    accelerate numpy starlette uvicorn python-multipart websockets
-
-# Bake the Nano weights into the image so cold starts don't download them
-ENV HF_HOME=/models
-RUN python -c "from huggingface_hub import snapshot_download; snapshot_download('CohereLabs/cohere-transcribe-2.0-nano')"
-ENV HF_HUB_OFFLINE=1
+    accelerate numpy "onnxruntime>=1.24,<2" starlette uvicorn python-multipart websockets
 
 WORKDIR /app
-COPY server.py index.html ./
+COPY server.py index.html earshot_onnx.py ./
+COPY earshot_assets/ ./earshot_assets/
+
+# Bake the default model into the image so cold starts can run offline.
+ENV HF_HOME=/models
+RUN python -c "from earshot_onnx import download_assets; download_assets()"
+RUN python -c "from huggingface_hub import snapshot_download; snapshot_download('CohereLabs/cohere-transcribe-2.0-nano')"
+ENV HF_HUB_OFFLINE=1
 
 EXPOSE 8080
 CMD ["python", "server.py", "--host", "0.0.0.0", "--port", "8080"]

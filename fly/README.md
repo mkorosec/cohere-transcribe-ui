@@ -1,6 +1,6 @@
 # Deploying to Fly.io
 
-An experimental CPU-only deployment of the Nano model on [Fly.io](https://fly.io/). The model weights are baked into the image, and the machine scales to zero when idle.
+An experimental CPU-only deployment of the 4-bit Earshot Nano model on [Fly.io](https://fly.io/). The model weights are baked into the image, and the machine scales to zero when idle.
 
 Change `app` in `fly.toml` to your own app name, then run this from the repository root:
 
@@ -8,7 +8,7 @@ Change `app` in `fly.toml` to your own app name, then run this from the reposito
 fly deploy . --config fly/fly.toml
 ```
 
-On a `performance-2x` machine (2 CPUs, 6 GB RAM), transcription runs at about 4x realtime and a cold start takes around 40 seconds. It handles one transcription at a time, so it's best for a single user.
+The deployment handles one transcription at a time. The example configuration uses a `performance-2x` machine (2 CPUs, 6 GB RAM).
 
 ## Cost
 

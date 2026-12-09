@@ -1,4 +1,4 @@
-"""Local web UI for the Cohere Transcribe 2 speech recognition models (Nano and full).
+"""Local web UI for Cohere Transcribe 2, using Earshot Nano by default.
 
 Run with:  .venv/bin/python server.py   then open http://127.0.0.1:8777/
 """
@@ -18,7 +18,6 @@ import time
 import urllib.parse
 
 import numpy as np
-import torch
 import uvicorn
 from starlette.applications import Starlette
 from starlette.requests import Request
@@ -26,22 +25,27 @@ from starlette.responses import FileResponse, JSONResponse, PlainTextResponse, R
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
+from earshot_onnx import MODEL_ID as EARSHOT_ID, SAMPLE_RATE, EarshotNano, split_audio
+
 MODELS = {
+    "earshot": {"id": EARSHOT_ID, "label": "Earshot Nano (4-bit)"},
     "nano": {"id": "CohereLabs/cohere-transcribe-2.0-nano", "label": "Nano (450M)"},
     "full": {"id": "CohereLabs/cohere-transcribe-2.0", "label": "Full (2B)"},
 }
-DEFAULT_MODEL = "nano"
-enabled_models = [DEFAULT_MODEL]  # --full adds "full"
+DEFAULT_MODEL = "earshot"
+enabled_models = [DEFAULT_MODEL]
+if all(importlib.util.find_spec(package) for package in ("torch", "torchaudio", "transformers")):
+    enabled_models.append("nano")
 LANGUAGES = ["ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"]
-SAMPLE_RATE = 16_000
 HERE = pathlib.Path(__file__).parent
 # Optional: the YouTube URL field only appears when yt-dlp is installed
 HAS_YTDLP = importlib.util.find_spec("yt_dlp") is not None
 # Only YouTube URLs are fetched, so the server can't be used to request arbitrary URLs
 YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
 
-state = {"device": None, "models": {}, "status": {key: "waiting" for key in MODELS}}
-lock = threading.Lock()  # one inference at a time on the GPU
+state = {"device": "cpu", "models": {}, "status": {key: "available" for key in MODELS}}
+lock = threading.Lock()  # one inference at a time
+load_lock = threading.Lock()
 
 
 class ModelNotReady(Exception):
@@ -49,6 +53,8 @@ class ModelNotReady(Exception):
 
 
 def pick_device():
+    import torch
+
     if torch.backends.mps.is_available():
         return "mps"
     if torch.cuda.is_available():
@@ -56,24 +62,33 @@ def pick_device():
     return "cpu"
 
 
-def load_model(key):
-    from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
+def ensure_model(key):
+    if state["status"][key] == "ready":
+        return
+    with load_lock:
+        if state["status"][key] != "ready":
+            load_model(key)
 
+
+def load_model(key):
     model_id = MODELS[key]["id"]
-    state["device"] = device = state["device"] or pick_device()
     state["status"][key] = "loading"
-    print(f"Loading {model_id} on {device}...")
+    print(f"Loading {model_id}...")
     try:
-        # Load from the local snapshot directory: with HF_HUB_OFFLINE=1, loading by repo ID
-        # silently falls back to the wrong tokenizer for word alignment (its subfolder is skipped)
-        from huggingface_hub import snapshot_download
-        path = snapshot_download(model_id)
-        processor = AutoProcessor.from_pretrained(path)
-        # bfloat16 weights are much slower than float32 on CPU
-        dtype = torch.float32 if device == "cpu" else "auto"
-        model = AutoModelForSpeechSeq2Seq.from_pretrained(path, device_map=device, dtype=dtype)
-        state["models"][key] = (processor, model)
-        # Warm up so the first real request isn't slow
+        if key == "earshot":
+            state["models"][key] = EarshotNano()
+        else:
+            import torch
+            from huggingface_hub import snapshot_download
+            from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
+
+            # Loading from the snapshot keeps the alignment tokenizer available offline.
+            path = snapshot_download(model_id)
+            processor = AutoProcessor.from_pretrained(path)
+            device = pick_device()
+            dtype = torch.float32 if device == "cpu" else "auto"
+            model = AutoModelForSpeechSeq2Seq.from_pretrained(path, device_map=device, dtype=dtype)
+            state["models"][key] = (processor, model)
         transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32), "en", "verbatim", True, key)
     except Exception as e:
         state["models"].pop(key, None)
@@ -115,6 +130,9 @@ def transcribe(audio: np.ndarray, language, mode: str, timestamps: bool, model_k
     """With `on_chunk`, calls on_chunk(done, total, text, words) once before the first chunk and after each one."""
     if model_key not in state["models"]:
         raise ModelNotReady(f"{MODELS[model_key]['label']} is not ready ({state['status'][model_key]})")
+    if model_key == "earshot":
+        return transcribe_earshot(state["models"][model_key], audio, language, mode, timestamps, on_chunk)
+    import torch
     from transformers import BatchFeature
 
     processor, model = state["models"][model_key]
@@ -155,6 +173,29 @@ def transcribe(audio: np.ndarray, language, mode: str, timestamps: bool, model_k
     # join_words leaves out the space between Chinese and Japanese chunks, as the processor does
     text = join_words([{"text": t} for t in texts])
     return {"text": text, "words": words if timestamps else None, "elapsed": elapsed, "model": model_key}
+
+
+def transcribe_earshot(model, audio, language, mode, timestamps, on_chunk):
+    texts, words = [], []
+    chunks = list(split_audio(audio))
+    with lock:
+        start = time.perf_counter()
+        if on_chunk:
+            on_chunk(0, len(chunks), "", [])
+        for i, (start_sample, chunk) in enumerate(chunks, 1):
+            text, chunk_words = model.transcribe_chunk(chunk, language, mode, timestamps)
+            offset = start_sample / SAMPLE_RATE
+            for word in chunk_words:
+                word["start"] = round(word["start"] + offset, 2)
+                word["end"] = round(word["end"] + offset, 2)
+            if text:
+                texts.append({"text": text})
+            words.extend(chunk_words)
+            if on_chunk:
+                on_chunk(i, len(chunks), text, chunk_words)
+        elapsed = time.perf_counter() - start
+    return {"text": join_words(texts), "words": words if timestamps else None,
+            "elapsed": elapsed, "model": "earshot"}
 
 
 async def homepage(request: Request):
@@ -200,6 +241,7 @@ async def transcribe_endpoint(request: Request):
     if len(audio) < SAMPLE_RATE // 10:
         return JSONResponse({"error": "Audio is too short"}, status_code=400)
 
+    await asyncio.to_thread(ensure_model, model_key)
     if form.get("stream") == "1":
         return StreamingResponse(stream_transcription(audio, language, mode, timestamps, model_key),
                                  media_type="application/x-ndjson")
@@ -425,8 +467,12 @@ async def live_endpoint(ws: WebSocket):
     mode = ws.query_params.get("mode", "verbatim")
     model_key = ws.query_params.get("model") or DEFAULT_MODEL
     if (language is not None and language not in LANGUAGES) or mode not in ("verbatim", "clean") \
-            or model_key not in state["models"]:
-        await ws.close(code=1008, reason="Bad language or mode, or model not ready")
+            or model_key not in enabled_models:
+        await ws.close(code=1008, reason="Bad language, mode, or model")
+        return
+    await asyncio.to_thread(ensure_model, model_key)
+    if model_key not in state["models"]:
+        await ws.close(code=1011, reason="Model failed to load")
         return
     session = LiveSession(language, mode, model_key)
     closed = asyncio.Event()
@@ -467,11 +513,16 @@ async def live_endpoint(ws: WebSocket):
 
 @contextlib.asynccontextmanager
 async def lifespan(app):
-    await asyncio.to_thread(load_model, DEFAULT_MODEL)
-    # Load the other models in the background so the page is usable straight away
-    for key in enabled_models:
-        if key != DEFAULT_MODEL:
-            threading.Thread(target=load_model, args=(key,), daemon=True).start()
+    state["status"][DEFAULT_MODEL] = "waiting"
+    if "full" in enabled_models:
+        state["status"].update(nano="waiting", full="waiting")
+
+    def preload():
+        for key in enabled_models:
+            if state["status"][key] == "waiting":
+                ensure_model(key)
+
+    threading.Thread(target=preload, daemon=True).start()
     yield
 
 
@@ -494,8 +545,10 @@ if __name__ == "__main__":
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8777)
     parser.add_argument("--full", action="store_true",
-                        help="Also load the full 2B model (4.3 GB download), enabling the model picker and comparison")
+                        help="Preload the original Nano and Full models for comparison (4.3 GB download for Full)")
     args = parser.parse_args()
     if args.full:
+        if "nano" not in enabled_models:
+            parser.error("--full requires the Python model dependencies (make install-server-models)")
         enabled_models.append("full")
     uvicorn.run(app, host=args.host, port=args.port)

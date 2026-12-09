@@ -1,30 +1,23 @@
 # cohere-transcribe-ui
 
-A local web UI for the [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) speech recognition models: [Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) (450M) and Full (2B).
+A local web UI for Cohere Transcribe 2. The Python server uses [Earshot’s 4-bit Nano export](https://huggingface.co/rjwittams/cohere-transcribe-2-nano-onnx-q4) with native ONNX Runtime on the CPU. The same model powers files, recordings, and live transcription.
 
 Here's [background on this project](https://simonwillison.net/2026/Dec/7/transcribe-2/) and [a video demo on YouTube](https://www.youtube.com/watch?v=Zru_YHvgCFM).
 
 ## Requirements
 
-- Python 3.11+ (tested on 3.12, 3.14 and 3.15) and [uv](https://docs.astral.sh/uv/)
+- Python 3.11+ and [uv](https://docs.astral.sh/uv/)
 - `ffmpeg` on your `PATH`
-- An Apple Silicon Mac or NVIDIA GPU is recommended; CPU works but is slower
 
 ## Install
 
-The models need the `main` branch of `transformers` until the next release:
-
 ```bash
-uv venv --python=3.12
-uv pip install "transformers[torch,audio] @ git+https://github.com/huggingface/transformers" \
-  starlette uvicorn python-multipart websockets
+make install
 ```
 
-Optionally, install [yt-dlp](https://github.com/yt-dlp/yt-dlp) to get a field for transcribing YouTube videos by URL. yt-dlp needs a JavaScript runtime for YouTube ([Deno](https://deno.com/) by default, see its docs for using Node instead):
+This installs native ONNX Runtime and yt-dlp. YouTube downloads also need a JavaScript runtime such as [Deno](https://deno.com/).
 
-```bash
-uv pip install "yt-dlp[default]"
-```
+Run `make install-server-models` to install Transformers and PyTorch for the original Nano and Full models. Those models can use an Apple Silicon or NVIDIA GPU when available.
 
 ## Run
 
@@ -34,17 +27,17 @@ uv pip install "yt-dlp[default]"
 
 Then open http://127.0.0.1:8777/
 
-This serves the Nano model only (a 0.9 GB download the first time).
+The server downloads about 308 MB of quantized weights on first startup and caches them for later runs. Select **Nano (450M)** to use the original model when its optional dependencies are installed.
 
 Options:
 
-- `--full` - also load the Full 2B model (a 4.3 GB download the first time). This adds a model picker and a *Compare models* button. The Full model loads in the background and becomes selectable when ready.
+- `--full` - also preload the original Nano and Full models (0.9 GB and 4.3 GB of weights) and enable *Compare models*.
 - `--host` - address to listen on (default `127.0.0.1`)
 - `--port` - port to listen on (default `8777`)
 
 ## Using it
 
-- **Transcribe a file**: drop an audio or video file on the page (or use *Choose file*), pick a language and mode (and a model, with `--full`), then click *Transcribe*.
+- **Transcribe a file**: drop an audio or video file on the page (or use *Choose file*), pick a language and mode (and optionally a model), then click *Transcribe*.
 - **Record**: *Record from microphone* records a clip, then transcribes it when you stop.
 - **Live transcription**: transcribes as you speak. Text updates about every 0.3s, corrections flash, and text turns solid once committed after a pause.
 - **Compare models** (with `--full`): runs Nano and Full on the same audio and highlights where the transcripts differ.
@@ -65,7 +58,7 @@ Then open `https://<your-machine>.<your-tailnet>.ts.net:8777/`. Stop serving wit
 
 ## License
 
-Apache 2.0, see [LICENSE](LICENSE). The Cohere Transcribe 2 models are also released under Apache 2.0.
+Apache 2.0, see [LICENSE](LICENSE). The Cohere Transcribe 2 models and [Earshot assets](earshot_assets/README.md) are also released under Apache 2.0.
 
 ## Screenshot
 
