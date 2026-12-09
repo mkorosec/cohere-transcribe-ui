@@ -140,6 +140,9 @@
         <option value="clean">Clean</option>
       </select>
     </label>
+    <label id="mic-field" hidden>Microphone
+      <select id="mic"></select>
+    </label>
     <label><input type="checkbox" id="timestamps" checked> Word timestamps</label>
     <button class="primary" id="go" disabled>Transcribe</button>
     <progress id="progress" hidden></progress>
@@ -230,6 +233,25 @@ async function loadInfo(first) {
 loadInfo(true);
 $("model").onchange = updateButtons;
 
+// Browsers only reveal device names once the page has microphone permission,
+// so the picker appears after the first recording (or right away if already allowed)
+async function renderMics() {
+  const devices = (await navigator.mediaDevices.enumerateDevices())
+    .filter(d => d.kind === "audioinput" && d.label && d.deviceId !== "default");
+  $("mic-field").hidden = !devices.length;
+  const sel = $("mic"), current = sel.value || localStorage.getItem("mic") || "";
+  sel.textContent = "";
+  sel.append(new Option("System default", ""));
+  for (const d of devices) sel.append(new Option(d.label, d.deviceId));
+  sel.value = devices.some(d => d.deviceId === current) ? current : "";
+}
+const micConstraints = () => $("mic").value ? {deviceId: {exact: $("mic").value}} : {};
+$("mic").onchange = () => localStorage.setItem("mic", $("mic").value);
+if (navigator.mediaDevices) {  // missing on plain-http pages opened from another device
+  navigator.mediaDevices.ondevicechange = renderMics;
+  renderMics();
+}
+
 function setAudio(blob, name) {
   audioBlob = blob; audioName = name;
   $("filename").textContent = name;
@@ -273,8 +295,9 @@ drop.ondrop = e => {
 $("record").onclick = async () => {
   if (recorder && recorder.state === "recording") { recorder.stop(); return; }
   let stream;
-  try { stream = await navigator.mediaDevices.getUserMedia({audio: true}); }
+  try { stream = await navigator.mediaDevices.getUserMedia({audio: micConstraints()}); }
   catch (e) { setStatus("Microphone access denied: " + e.message, true); return; }
+  renderMics();
   const chunks = [];
   recorder = new MediaRecorder(stream);
   recorder.ondataavailable = e => chunks.push(e.data);
@@ -471,8 +494,9 @@ async function startLive() {
   let stream;
   try {
     stream = await navigator.mediaDevices.getUserMedia({
-      audio: {echoCancellation: true, noiseSuppression: true, autoGainControl: true}});
+      audio: {...micConstraints(), echoCancellation: true, noiseSuppression: true, autoGainControl: true}});
   } catch (e) { ctx.close(); setStatus("Microphone access denied: " + e.message, true); return; }
+  renderMics();
   await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], {type: "application/javascript"})));
   const src = ctx.createMediaStreamSource(stream);
   const node = new AudioWorkletNode(ctx, "capture");
