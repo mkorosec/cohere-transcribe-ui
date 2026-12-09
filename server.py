@@ -7,6 +7,7 @@ import asyncio
 import collections
 import contextlib
 import importlib.util
+import json
 import re
 import pathlib
 import subprocess
@@ -21,7 +22,7 @@ import torch
 import uvicorn
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import FileResponse, JSONResponse, PlainTextResponse, Response
+from starlette.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
@@ -109,33 +110,51 @@ def download_youtube(url: str) -> tuple[bytes, str, str]:
         return path.read_bytes(), path.stem, path.suffix.lstrip(".")
 
 
-def transcribe(audio: np.ndarray, language, mode: str, timestamps: bool, model_key: str = DEFAULT_MODEL) -> dict:
+def transcribe(audio: np.ndarray, language, mode: str, timestamps: bool, model_key: str = DEFAULT_MODEL,
+               on_chunk=None) -> dict:
+    """With `on_chunk`, calls on_chunk(done, total, text, words) once before the first chunk and after each one."""
     if model_key not in state["models"]:
         raise ModelNotReady(f"{MODELS[model_key]['label']} is not ready ({state['status'][model_key]})")
+    from transformers import BatchFeature
+
     processor, model = state["models"][model_key]
     with lock, torch.inference_mode():
         start = time.perf_counter()
-        inputs = processor.apply_transcription_request(
-            audio, language=language, transcript_mode=mode
-        ).to(model.device, dtype=model.dtype)
-        chunk_index = inputs["audio_chunk_index"]
-        if timestamps:
-            out = model.generate(**inputs, return_alignment_logits=True)
-            text = processor.decode(out.sequences, skip_special_tokens=True, audio_chunk_index=chunk_index)[0]
-            aligned = processor.align_word_timestamps(
-                [text], out.alignment_logits, inputs["attention_mask"],
-                language=language, audio_chunk_index=chunk_index,
-            )[0]
-            words = [
-                {"text": w["text"], "start": w["timestamp"][0], "end": w["timestamp"][1]}
-                for w in aligned["chunks"]
-            ]
-        else:
-            out = model.generate(**inputs)
-            text = processor.decode(out, skip_special_tokens=True, audio_chunk_index=chunk_index)[0]
-            words = None
+        # The processor splits long audio into chunks of up to 35 s at quiet points. Generate them one at a time:
+        # as a single batch, GPU memory grows with the length of the audio and long videos run out of it.
+        inputs = processor.apply_transcription_request(audio, language=language, transcript_mode=mode)
+        hop = processor.feature_extractor.hop_length / processor.feature_extractor.sampling_rate
+        texts, words, offset = [], [], 0.0
+        total = len(inputs["audio_chunk_index"])
+        if on_chunk:
+            on_chunk(0, total, "", [])
+        for row in range(total):
+            chunk = BatchFeature({k: v[row:row + 1] for k, v in inputs.items() if k != "audio_chunk_index"})
+            chunk = chunk.to(model.device, dtype=model.dtype)
+            chunk_words = []
+            if timestamps:
+                out = model.generate(**chunk, return_alignment_logits=True)
+                text = processor.decode(out.sequences[0], skip_special_tokens=True)
+                aligned = processor.align_word_timestamps(
+                    text, out.alignment_logits, chunk["attention_mask"], language=language)
+                # Word times are relative to the chunk: shift them by where it starts
+                chunk_words = [
+                    {"text": w["text"], "start": round(offset + w["timestamp"][0], 2),
+                     "end": round(offset + w["timestamp"][1], 2)}
+                    for w in aligned["chunks"]
+                ]
+                words += chunk_words
+            else:
+                text = processor.decode(model.generate(**chunk)[0], skip_special_tokens=True)
+            if text:
+                texts.append(text)
+            offset += chunk["attention_mask"].sum().item() * hop
+            if on_chunk:
+                on_chunk(row + 1, total, text, chunk_words)
         elapsed = time.perf_counter() - start
-    return {"text": text, "words": words, "elapsed": elapsed, "model": model_key}
+    # join_words leaves out the space between Chinese and Japanese chunks, as the processor does
+    text = join_words([{"text": t} for t in texts])
+    return {"text": text, "words": words if timestamps else None, "elapsed": elapsed, "model": model_key}
 
 
 async def homepage(request: Request):
@@ -181,12 +200,41 @@ async def transcribe_endpoint(request: Request):
     if len(audio) < SAMPLE_RATE // 10:
         return JSONResponse({"error": "Audio is too short"}, status_code=400)
 
+    if form.get("stream") == "1":
+        return StreamingResponse(stream_transcription(audio, language, mode, timestamps, model_key),
+                                 media_type="application/x-ndjson")
     try:
         result = await asyncio.to_thread(transcribe, audio, language, mode, timestamps, model_key)
     except ModelNotReady as e:
         return JSONResponse({"error": str(e)}, status_code=503)
     result["duration"] = len(audio) / SAMPLE_RATE
     return JSONResponse(result)
+
+
+async def stream_transcription(audio, language, mode, timestamps, model_key):
+    """JSON lines: a "progress" line per chunk with its text and words, then a "result" or an "error" line."""
+    loop = asyncio.get_running_loop()
+    queue = asyncio.Queue()
+
+    def send(msg):
+        loop.call_soon_threadsafe(queue.put_nowait, msg)
+
+    def run():
+        try:
+            result = transcribe(audio, language, mode, timestamps, model_key, on_chunk=lambda done, total, text, words:
+                                send({"type": "progress", "done": done, "total": total, "text": text, "words": words}))
+            send({"type": "result", **result, "duration": len(audio) / SAMPLE_RATE})
+        except Exception as e:  # such as CUDA out of memory: report it instead of cutting the stream off
+            send({"type": "error", "error": str(e)})
+
+    threading.Thread(target=run, daemon=True).start()
+    while True:
+        msg = await queue.get()
+        yield json.dumps(msg) + "\n"
+        if msg["type"] != "progress":
+            return
+
+
 async def youtube_endpoint(request: Request):
     """Return the audio of a YouTube video; the page then treats it like a chosen file."""
     if not HAS_YTDLP:

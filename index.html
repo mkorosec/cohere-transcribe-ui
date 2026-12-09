@@ -52,6 +52,7 @@
   }
   select:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   select:disabled { opacity: 0.5; cursor: default; }
+  #progress { width: 180px; accent-color: var(--accent); }
   input[type=checkbox] { width: 1.1em; height: 1.1em; margin: 0; accent-color: var(--accent); }
   #filename { margin-top: 12px; font-size: 0.9rem; }
   audio { width: 100%; margin-top: 16px; }
@@ -141,6 +142,7 @@
     </label>
     <label><input type="checkbox" id="timestamps" checked> Word timestamps</label>
     <button class="primary" id="go" disabled>Transcribe</button>
+    <progress id="progress" hidden></progress>
     <button id="compare-btn" disabled hidden>Compare models</button>
   </div>
 
@@ -566,8 +568,13 @@ async function transcribe() {
   fd.append("mode", $("mode").value);
   fd.append("timestamps", $("timestamps").checked ? "1" : "0");
   fd.append("model", $("model").value);
+  fd.append("stream", "1");
   $("go").dataset.busy = "1"; updateButtons();
-  setStatus(`Transcribing with ${modelLabel($("model").value)}…`);
+  const label = `Transcribing with ${modelLabel($("model").value)}…`;
+  setStatus(label);
+  const bar = $("progress");
+  bar.removeAttribute("value");  // indeterminate while the audio uploads and decodes
+  bar.hidden = false;
   $("output").textContent = ""; $("actions").classList.remove("show");
   $("details").hidden = true; $("compare").hidden = true;
   const request = {
@@ -578,8 +585,30 @@ async function transcribe() {
   };
   try {
     const r = await fetch("/transcribe", {method: "POST", body: fd});
-    const data = await r.json();
-    if (!r.ok) throw new Error(data.error || r.statusText);
+    if (!r.ok) throw new Error((await r.json()).error || r.statusText);
+    // The server sends a JSON line per chunk of audio (~35 s) as it is transcribed, then the whole result
+    const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+    const texts = [], words = [];
+    let buffer = "", data = null;
+    while (!data) {
+      const {value, done} = await reader.read();
+      if (done) throw new Error("the connection closed before the transcription finished");
+      const lines = (buffer + value).split("\n");
+      buffer = lines.pop();
+      for (const line of lines) {
+        const msg = JSON.parse(line);
+        if (msg.type === "error") throw new Error(msg.error);
+        if (msg.type === "result") { data = msg; break; }
+        if (msg.text) texts.push(msg.text);
+        words.push(...msg.words);
+        bar.max = msg.total; bar.value = msg.done;
+        if (msg.total > 1) setStatus(`${label} ${msg.done} of ${msg.total} chunks`);
+        if (!msg.done) continue;
+        // Partial result: playback highlighting follows it, and Copy/Download stay hidden until the end
+        result = {text: joinText(texts), words: request.timestamps ? words : null};
+        render(result, false);
+      }
+    }
     result = data;
     render(data);
     renderDetails(data, request);
@@ -588,6 +617,7 @@ async function transcribe() {
   } catch (e) {
     setStatus("Error: " + e.message, true);
   } finally {
+    bar.hidden = true;
     $("go").dataset.busy = ""; updateButtons();
   }
 }
@@ -652,7 +682,8 @@ function renderCompare(results) {
 }
 $("compare-btn").onclick = compareModels;
 
-function render(data) {
+// `final` is false for the partial transcript shown while chunks are still being transcribed
+function render(data, final = true) {
   const out = $("output");
   out.textContent = "";
   if (data.words && data.words.length) {
@@ -669,6 +700,7 @@ function render(data) {
   } else {
     out.textContent = data.text;
   }
+  if (!final) return;  // Copy and Download act on the finished result
   $("srt").hidden = !(data.words && data.words.length);
   $("actions").classList.add("show");
 }
