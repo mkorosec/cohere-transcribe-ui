@@ -49,6 +49,7 @@ Options:
 - **Live transcription**: transcribes as you speak. Text updates about every 0.3s, corrections flash, and text turns solid once committed after a pause.
 - **Compare models** (with `--full`): runs Nano and Full on the same audio and highlights where the transcripts differ.
 - With *Word timestamps* on, click any word (or table row) to play from that point. Download the result as SRT or JSON.
+- **Playback**: Space plays and pauses, ← and → skip 5 seconds. When you scroll down past the player, it floats in the bottom right corner.
 
 Language can be set or auto-detected; pick it explicitly for clips under about 4 seconds. *Verbatim* keeps fillers like "uh"; *Clean* removes them.
 

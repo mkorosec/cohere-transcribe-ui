@@ -56,6 +56,12 @@
   input[type=checkbox] { width: 1.1em; height: 1.1em; margin: 0; accent-color: var(--accent); }
   #filename { margin-top: 12px; font-size: 0.9rem; }
   audio { width: 100%; margin-top: 16px; }
+  /* Once the player scrolls out of view it floats in the bottom right corner, in the margin where there is room */
+  #player.floating { position: fixed; right: 16px; bottom: 16px; margin: 0; z-index: 10;
+                     width: clamp(300px, calc((100vw - 760px) / 2 - 32px), 420px);
+                     border-radius: 28px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25); }
+  .hint { margin: 6px 0 0; font-size: 0.85rem; color: var(--muted); }
+  #player[hidden] + .hint { display: none; }
   #status { margin: 16px 0; color: var(--muted); min-height: 1.5em; }
   #status.error { color: var(--err); }
   #output { font-size: 1.1rem; line-height: 1.7; white-space: pre-wrap; }
@@ -149,7 +155,10 @@
     <button id="compare-btn" disabled hidden>Compare models</button>
   </div>
 
-  <audio id="player" controls hidden></audio>
+  <div id="player-slot">
+    <audio id="player" controls hidden></audio>
+    <p class="hint">Keys: Space play/pause · ← → skip 5 s</p>
+  </div>
   <div id="status"></div>
   <div id="output"></div>
   <div class="actions" id="actions">
@@ -816,6 +825,26 @@ $("player").ontimeupdate = () => {
     if (on && !$("player").paused) scrollTableTo(tr);
   });
 };
+
+// Space plays/pauses, ←/→ skip 5 s. Not while typing in a field or using a dropdown, and not when the
+// player itself has focus: its own controls already handle these keys.
+document.addEventListener("keydown", e => {
+  const p = $("player");
+  if (p.hidden || e.ctrlKey || e.metaKey || e.altKey || e.target === p || e.target.closest("input, select, textarea")) return;
+  if (e.key === " ") p.paused ? p.play() : p.pause();
+  else if (e.key === "ArrowLeft" || e.key === "ArrowRight") p.currentTime += e.key === "ArrowLeft" ? -5 : 5;
+  else return;
+  e.preventDefault();  // no page scrolling
+  if (e.target.tagName === "BUTTON") e.target.blur();  // otherwise releasing Space would also click the button
+});
+
+// Float the player once it scrolls out of view above. Its slot keeps the height so the page doesn't jump.
+new IntersectionObserver(([e]) => {
+  const float = !e.isIntersecting && e.boundingClientRect.top < 0;
+  if (float === $("player").classList.contains("floating")) return;
+  $("player-slot").style.height = float ? $("player-slot").offsetHeight + "px" : "";
+  $("player").classList.toggle("floating", float);
+}).observe($("player-slot"));
 
 $("json").onclick = () => {
   const a = document.createElement("a");
