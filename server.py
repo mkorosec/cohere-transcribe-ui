@@ -6,18 +6,22 @@ Run with:  .venv/bin/python server.py   then open http://127.0.0.1:8777/
 import asyncio
 import collections
 import contextlib
+import importlib.util
 import re
 import pathlib
 import subprocess
+import sys
+import tempfile
 import threading
 import time
+import urllib.parse
 
 import numpy as np
 import torch
 import uvicorn
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import FileResponse, JSONResponse, PlainTextResponse
+from starlette.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
@@ -30,6 +34,10 @@ enabled_models = [DEFAULT_MODEL]  # --full adds "full"
 LANGUAGES = ["ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"]
 SAMPLE_RATE = 16_000
 HERE = pathlib.Path(__file__).parent
+# Optional: the YouTube URL field only appears when yt-dlp is installed
+HAS_YTDLP = importlib.util.find_spec("yt_dlp") is not None
+# Only YouTube URLs are fetched, so the server can't be used to request arbitrary URLs
+YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
 
 state = {"device": None, "models": {}, "status": {key: "waiting" for key in MODELS}}
 lock = threading.Lock()  # one inference at a time on the GPU
@@ -87,6 +95,20 @@ def decode_audio(data: bytes) -> np.ndarray:
     return np.frombuffer(proc.stdout, dtype=np.float32).copy()
 
 
+def download_youtube(url: str) -> tuple[bytes, str, str]:
+    """Download a YouTube video's audio track with yt-dlp. Returns (data, title, file extension)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        proc = subprocess.run(
+            [sys.executable, "-m", "yt_dlp", "--quiet", "--no-warnings", "--no-playlist",
+             "-f", "bestaudio[ext=m4a]/bestaudio/best", "-o", f"{tmp}/%(title).150B.%(ext)s", "--", url],
+            stdin=subprocess.DEVNULL, capture_output=True,
+        )
+        if proc.returncode != 0:
+            raise ValueError(proc.stderr.decode(errors="replace").strip() or "yt-dlp failed")
+        path = next(pathlib.Path(tmp).iterdir())
+        return path.read_bytes(), path.stem, path.suffix.lstrip(".")
+
+
 def transcribe(audio: np.ndarray, language, mode: str, timestamps: bool, model_key: str = DEFAULT_MODEL) -> dict:
     if model_key not in state["models"]:
         raise ModelNotReady(f"{MODELS[model_key]['label']} is not ready ({state['status'][model_key]})")
@@ -129,6 +151,7 @@ async def info(request: Request):
     return JSONResponse({
         "device": state["device"],
         "languages": LANGUAGES,
+        "youtube": HAS_YTDLP,
         "models": [{"key": k, "id": m["id"], "label": m["label"], "status": state["status"][k]}
                    for k, m in MODELS.items() if k in enabled_models],
     })
@@ -164,6 +187,21 @@ async def transcribe_endpoint(request: Request):
         return JSONResponse({"error": str(e)}, status_code=503)
     result["duration"] = len(audio) / SAMPLE_RATE
     return JSONResponse(result)
+async def youtube_endpoint(request: Request):
+    """Return the audio of a YouTube video; the page then treats it like a chosen file."""
+    if not HAS_YTDLP:
+        return JSONResponse({"error": "yt-dlp is not installed on the server"}, status_code=404)
+    form = await request.form()
+    url = str(form.get("url") or "").strip()
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https") or parts.hostname not in YOUTUBE_HOSTS:
+        return JSONResponse({"error": "Not a YouTube URL"}, status_code=400)
+    try:
+        data, title, ext = await asyncio.to_thread(download_youtube, url)
+    except ValueError as e:
+        return JSONResponse({"error": f"Could not download: {e}"}, status_code=502)
+    return Response(data, media_type="audio/mp4" if ext == "m4a" else f"audio/{ext}",
+                    headers={"X-Title": urllib.parse.quote(title)})
 
 
 # ---------------------------------------------------------------------------
@@ -395,6 +433,7 @@ app = Starlette(
         Route("/info", info),
         Route("/robots.txt", robots_txt),
         Route("/transcribe", transcribe_endpoint, methods=["POST"]),
+        Route("/youtube", youtube_endpoint, methods=["POST"]),
         WebSocketRoute("/live", live_endpoint),
     ],
     lifespan=lifespan,

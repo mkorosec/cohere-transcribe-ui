@@ -20,6 +20,12 @@ uv pip install "transformers[torch,audio] @ git+https://github.com/huggingface/t
   starlette uvicorn python-multipart websockets
 ```
 
+Optionally, install [yt-dlp](https://github.com/yt-dlp/yt-dlp) to get a field for transcribing YouTube videos by URL. yt-dlp needs a JavaScript runtime for YouTube ([Deno](https://deno.com/) by default, see its docs for using Node instead):
+
+```bash
+uv pip install "yt-dlp[default]"
+```
+
 ## Run
 
 ```bash

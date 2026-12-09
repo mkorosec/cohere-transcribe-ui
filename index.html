@@ -27,6 +27,9 @@
   #drop.over { border-color: var(--accent); }
   #drop p { margin: 0 0 12px; color: var(--muted); }
   #drop .buttons { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+  #yt { display: flex; gap: 8px; max-width: 520px; margin: 12px auto 0; }
+  #yt input { flex: 1; min-width: 0; font: inherit; font-size: 0.95rem; line-height: 1.25; padding: 0.5em 0.75em;
+              color: var(--field-fg); background: var(--field-bg); border: 1px solid var(--field-border); border-radius: 6px; }
   button { font: inherit; line-height: 1.25; padding: 0.5em 0.9em; border-radius: 6px;
            border: 1px solid var(--field-border); background: var(--field-bg); color: var(--field-fg); cursor: pointer; }
   button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
@@ -115,6 +118,10 @@
       <button id="record">Record from microphone</button>
       <button id="live">Live transcription</button>
     </div>
+    <form id="yt" hidden>
+      <input type="url" name="url" id="yt-url" placeholder="…or paste a YouTube URL" required>
+      <button id="yt-go">Fetch audio</button>
+    </form>
     <input type="file" id="file" accept="audio/*,video/*" hidden>
     <div id="filename"></div>
   </div>
@@ -207,6 +214,7 @@ async function loadInfo(first) {
   models = info.models;
   if (first) {
     $("info").textContent = `Cohere Transcribe 2 · running locally on ${info.device}`;
+    $("yt").hidden = !info.youtube;
     for (const code of info.languages) {
       const o = document.createElement("option");
       o.value = code; o.textContent = LANG_NAMES[code] || code;
@@ -234,6 +242,21 @@ function setStatus(msg, isError) {
   $("status").textContent = msg;
   $("status").classList.toggle("error", !!isError);
 }
+
+$("yt").onsubmit = async e => {
+  e.preventDefault();
+  $("yt-go").disabled = true;
+  setStatus("Downloading audio from YouTube…");
+  try {
+    const r = await fetch("/youtube", {method: "POST", body: new FormData($("yt"))});
+    if (!r.ok) throw new Error((await r.json()).error || r.statusText);
+    setAudio(await r.blob(), decodeURIComponent(r.headers.get("X-Title")));
+  } catch (err) {
+    setStatus("Error: " + err.message, true);
+  } finally {
+    $("yt-go").disabled = false;
+  }
+};
 
 $("choose").onclick = () => $("file").click();
 $("file").onchange = e => { const f = e.target.files[0]; if (f) setAudio(f, f.name); };
